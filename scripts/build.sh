@@ -17,6 +17,8 @@ xpc="$app/Contents/XPCServices/PriceService.xpc"
 mkdir -p "$xpc/Contents/MacOS"
 cp Resources/PriceService-Info.plist "$xpc/Contents/Info.plist"
 cp .build/release/PriceService "$xpc/Contents/MacOS/PriceService"
+# Debug symbols carry the build folder's path.
+strip -S "$app/Contents/MacOS/TokenDaily" "$xpc/Contents/MacOS/PriceService"
 codesign --force --sign - --options runtime --entitlements Resources/PriceService.entitlements "$xpc"
 codesign --force --sign - --options runtime --entitlements Resources/TokenDaily.entitlements "$app"
 codesign --verify --strict --deep "$app"
