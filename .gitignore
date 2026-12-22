@@ -1,0 +1,6 @@
+.build/
+dist/
+.DS_Store
+__pycache__/
+# 含真实项目名和会话标题，只留在本地
+预览-*.png

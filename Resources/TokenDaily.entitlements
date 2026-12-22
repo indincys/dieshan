@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Sandboxed without any network entitlement, so macOS itself refuses every connection.
+     The only access outside the app's container is read-only, to the session folders and databases listed here. Prices come through PriceService.xpc, which is
+     the opposite: network, no files. -->
+<plist version="1.0"><dict>
+<key>com.apple.security.app-sandbox</key><true/>
+<key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+<array>
+<string>/.claude/projects/</string>
+<string>/.codex/sessions/</string>
+<string>/.codex/archived_sessions/</string>
+<string>/.gemini/antigravity/conversations/</string>
+<string>/.gemini/antigravity-cli/conversations/</string>
+<string>/.codex/session_index.jsonl</string>
+<string>/.gemini/antigravity/conversation_summaries.db</string>
+<string>/.gemini/antigravity/conversation_summaries.db-wal</string>
+<string>/.gemini/antigravity/conversation_summaries.db-shm</string>
+<string>/.gemini/antigravity-cli/conversation_summaries.db</string>
+<string>/.gemini/antigravity-cli/conversation_summaries.db-wal</string>
+<string>/.gemini/antigravity-cli/conversation_summaries.db-shm</string>
+<string>/.dsh/sessions/</string>
+<string>/.local/share/opencode/opencode.db</string>
+<string>/.local/share/opencode/opencode.db-wal</string>
+<string>/.local/share/opencode/opencode.db-shm</string>
+<string>/.cc-switch/cc-switch.db</string>
+<string>/.cc-switch/cc-switch.db-wal</string>
+<string>/.cc-switch/cc-switch.db-shm</string>
+</array>
+</dict></plist>

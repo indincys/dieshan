@@ -1,0 +1,4 @@
+#!/bin/bash
+# Builds quietly; prints only errors and fails if there are any.
+cd "$(dirname "$0")/.."; swift build -c release --product "${1:-TokenDaily}" > .build/make.log 2>&1 && exit 0
+grep 'error:' .build/make.log | grep -o 'Sources.*' | cut -c1-240 | sort -u | head -20; exit 1
