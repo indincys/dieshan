@@ -389,7 +389,8 @@ struct TodayScene: View {
         TimelineView(.periodic(from: .now, by: 60)) { time in
             let sky = Sky(time.date)
             ZStack(alignment: .topLeading) {
-                Backdrop(sky: sky, water: Self.water, moves: moves, live: live, lean: lean)
+                // Until late morning the sun or moon is on the side where the text stands, and stays under it.
+                Backdrop(sky: sky, water: Self.water, moves: moves, live: live, lean: lean, climb: 0.34 * min(1, max(0, (sky.hour - 9) / 3)))
                 lanterns(sky).offset(x: lean.width * -6, y: lean.height * -4)
                 Ridges(terrain: grown ? terrain(t) : Terrain(v: [Double](repeating: 0, count: Client.stack.count * Terrain.samples)),
                        colors: Client.stack.map(\.color), height: Self.height, water: Self.water, sky: sky, focus: hovered.map { Double($0) / 96...Double($0 + 1) / 96 })

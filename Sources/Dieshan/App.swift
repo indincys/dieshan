@@ -2,35 +2,42 @@ import AppKit
 import SwiftUI
 import UsageCore
 
+/// The menu bar icon and the windows are the app's own; SwiftUI contributes the usual menus.
 struct DieshanApp: App {
-    @State private var model: AppModel
-
-    init() {
-        let model = AppModel()
-        _model = State(initialValue: model)
-        // `--stats` opens the statistics window at launch; `--panel` shows the menu bar panel in a window; `--celebrate N`
-        // plays the celebration for N billion; `--dark` looks as it does at night.
-        let args = CommandLine.arguments
-        Task { @MainActor in
-            if args.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
-            if args.contains("--stats") { WindowKeeper.shared.showStats(model) }
-            if args.contains("--panel") { WindowKeeper.shared.show("今天", TodayPanel(model: model), resizable: false) }
-            if let i = args.firstIndex(of: "--celebrate"), i + 1 < args.count, let n = Int(args[i + 1]) {
-                while model.updated == nil || model.working { try? await Task.sleep(for: .milliseconds(200)) }
-                Celebrations.shared.show(n > 0 ? .lifetime(n) : .day(1), model: model)
-            }
-        }
-    }
+    @NSApplicationDelegateAdaptor private var delegate: Delegate
 
     var body: some Scene {
-        MenuBarExtra {
-            TodayPanel(model: model)
-        } label: {
-            Image(nsImage: Peaks.glyph(Double(model.today.amount.tokens.total % Milestone.lantern) / Double(Milestone.lantern)))
-                .accessibilityLabel("叠山")
-            if let text = model.menuBarText { Text(text) }
+        Settings { EmptyView() }.commands { CommandGroup(replacing: .appSettings) {} }
+    }
+
+    final class Delegate: NSObject, NSApplicationDelegate {
+        private var model: AppModel?
+
+        func applicationDidFinishLaunching(_ n: Notification) {
+            let model = AppModel()
+            self.model = model
+            MenuBar.shared.start(model)
+            // `--stats` opens the statistics window at launch; `--panel` the panel under the icon; `--celebrate N`
+            // plays the celebration for N billion; `--dark` looks as it does at night.
+            let args = CommandLine.arguments
+            if args.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
+            if args.contains("--stats") { WindowKeeper.shared.showStats(model) }
+            if args.contains("--panel") { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MenuBar.shared.open(model) } }
+            if let i = args.firstIndex(of: "--celebrate"), i + 1 < args.count, let n = Int(args[i + 1]) {
+                Task { @MainActor in
+                    while model.updated == nil || model.working { try? await Task.sleep(for: .milliseconds(200)) }
+                    Celebrations.shared.show(n > 0 ? .lifetime(n) : .day(1), model: model)
+                }
+            }
         }
-        .menuBarExtraStyle(.window)
+
+        func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+        /// Opening the app again, from the Finder or the Dock, brings up the window.
+        func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+            if let model { WindowKeeper.shared.showStats(model) }
+            return false
+        }
     }
 }
 
@@ -48,6 +55,7 @@ final class WindowKeeper: NSObject, NSWindowDelegate {
     }
 
     func show(_ title: String, _ view: some View, resizable: Bool, onClose: @escaping () -> Void = {}) {
+        MenuBar.shared.close()
         NSApp.setActivationPolicy(.regular)
         if windows[title] == nil {
             let host = NSHostingController(rootView: view)
