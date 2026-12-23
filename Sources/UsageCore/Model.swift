@@ -112,6 +112,7 @@ struct Parsed: Sendable {
     var events: [UsageEvent] = []
     var tools: [ToolEvent] = []
     var titles: [Title] = []
+    var timings: [Timing] = []
     var quota: Quota?
 }
 

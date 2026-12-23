@@ -19,6 +19,12 @@ enum Format {
         return (n.formatted(.number.locale(zh)), "")
     }
 
+    /// For a running total: one decimal, cut off instead of rounded, so it never names a round figure too early.
+    static func reached(_ n: Int64) -> (value: String, unit: String) {
+        guard n >= 100_000_000 else { return parts(n) }
+        return ((Double(n / 10_000_000) / 10).formatted(.number.precision(.fractionLength(1)).locale(zh)), "亿")
+    }
+
     static func text(_ n: Int64) -> String {
         let p = parts(n)
         return p.unit.isEmpty ? p.value : p.value + " " + p.unit
@@ -34,6 +40,23 @@ enum Format {
         return "$" + x.formatted(.number.precision(.fractionLength(x < 100 ? 2 : 0)).locale(zh))
     }
 
+    /// The cost of one request, often cents: four decimals below a dollar.
+    static func fine(_ x: Double) -> String { x >= 1 || x == 0 ? money(x) : x < 0.0001 ? "<$0.0001" : "$" + x.formatted(.number.precision(.fractionLength(4)).locale(zh)) }
+
+    static func seconds(_ x: Double) -> String { x < 99.95 ? x.formatted(.number.precision(.fractionLength(1)).locale(zh)) + " 秒" : duration(Int((x / 60).rounded())) }
+
+    private static let clocks: (DateFormatter, DateFormatter) = {
+        func f(_ s: String) -> DateFormatter {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = s
+            return f
+        }
+        return (f("HH:mm:ss"), f("MM-dd"))
+    }()
+    static func clock(_ d: Date) -> String { clocks.0.string(from: d) }
+    static func shortDay(_ d: Date) -> String { clocks.1.string(from: d) }
+
     /// A unit price: up to four decimals, without trailing zeros.
     static func rate(_ x: Double) -> String { "$" + x.formatted(.number.precision(.fractionLength(0...4)).locale(zh)) }
 
@@ -42,6 +65,11 @@ enum Format {
         if x > 0, x < 0.01 { return "<1%" }
         // Never round something short of everything up to 100%.
         return x >= 1 ? "100%" : (min(0.999, x)).formatted(.percent.precision(.fractionLength(1)).locale(zh))
+    }
+
+    /// How much more or less, as a share of what it was.
+    static func change(_ x: Double) -> String {
+        (x * 100).formatted(.number.precision(.fractionLength(x < 0.1 ? 1 : 0)).locale(zh)) + "%"
     }
 
     static func share(_ part: Int64, _ whole: Int64) -> String { percent(whole > 0 ? Double(part) / Double(whole) : nil) }

@@ -40,7 +40,7 @@ enum Ledger {
 
     /// What the ledger has beyond the events, per day, client and model. Days on which the events already have
     /// at least as many requests are complete; the last two days are skipped because both sides are still counting.
-    static func missing(_ rows: [LedgerRow], events: [Event], names: [Int32: String], id: (String) -> Int32,
+    static func missing(_ rows: [LedgerRow], events: EventList, names: [Int32: String], id: (String) -> Int32,
                         calendar: Calendar, now: Date) -> [Event] {
         struct Key: Hashable { var day: Int64; var client: Client; var model: String }
         struct Day: Hashable { var day: Int64; var client: Client }
@@ -53,7 +53,7 @@ enum Ledger {
 
         var have: [Key: (n: Int64, t: Tokens)] = [:], haveDay: [Day: Int64] = [:]
         var start: Int64 = 0, end: Int64 = 0
-        for e in events where e.time < limit {
+        events.each(.min, limit) { e in
             if e.time >= end || e.time < start {
                 let d = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(e.time)))
                 start = Int64(d.timeIntervalSince1970)

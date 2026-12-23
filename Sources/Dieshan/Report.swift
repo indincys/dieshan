@@ -35,12 +35,25 @@ enum ReportCommand {
         var filesOnly = snapshot
         filesOnly.backfill = []
         let fileStats = Stats(filesOnly, prices: prices, home: realHome)
+        // Days that are over: what they held no longer changes.
+        let cal = Calendar.current, today = cal.startOfDay(for: Date())
+        let week = (from: cal.date(byAdding: .day, value: -9, to: today)!, to: cal.date(byAdding: .day, value: -3, to: today)!)
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.dateFormat = "yyyy-MM-dd"
+        out["week"] = [Int(week.from.timeIntervalSince1970), Int(cal.date(byAdding: .day, value: 1, to: week.to)!.timeIntervalSince1970)]
         for c in stats.coverage() {
             var t = Tokens(), b = Tokens()
-            for e in snapshot.events where e.client == c.id { t += e.tokens }
+            snapshot.events.each { if $0.client == c.id { t += $0.tokens } }
             for e in snapshot.backfill where e.client == c.id { b += e.tokens }
             let own = fileStats.report(Query(from: stats.firstDay, to: Calendar.current.startOfDay(for: Date()), client: c.id))
-            clients[c.id.name] = ["costs": Dictionary(uniqueKeysWithValues: own.models.map { ($0.id, $0.cost) }), "saved": own.amount.saved,
+            let f = fileStats.findings(Query(from: week.from, to: week.to, client: c.id))
+            var found: [String: Any] = ["total": f.total, "before": f.before ?? -1, "night": f.night ?? -1, "topSession": f.dearest?.total ?? 0]
+            if let s = f.stretch { found["stretch"] = [Int(s.start.timeIntervalSince1970), Int(s.end.timeIntervalSince1970)] }
+            var days: [String: Int64] = [:]
+            snapshot.events.each { if $0.client == c.id { days[day.string(from: Date(timeIntervalSince1970: Double($0.time))), default: 0] += $0.tokens.total } }
+            clients[c.id.name] = ["findings": found, "days": days,
+                                  "costs": Dictionary(uniqueKeysWithValues: own.models.map { ($0.id, $0.cost) }), "saved": own.amount.saved,
                                   "sessions": own.sessions, "activeMinutes": own.activeMinutes, "toolCalls": own.toolCalls,
                                   "subagent": own.subagent, "incomplete": own.incomplete, "files": dict(t), "requests": c.requests, "backfill": dict(b), "backfillRequests": c.backfilledRequests]
         }

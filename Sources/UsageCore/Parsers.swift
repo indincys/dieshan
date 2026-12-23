@@ -14,6 +14,12 @@ struct FileState: Codable, Equatable, Sendable {
     /// Antigravity: last rows read.
     var lastGen: Int64 = -1
     var lastStep: Int64 = -1
+    // Optional, as everything added later must be: states saved without them still have to be readable.
+    /// Claude Code: when the latest requests were sent, in milliseconds, by their id.
+    var asked: [String: Int64]?
+    /// Codex: when the model was last given something, and the first reply of the turn.
+    var heard: Int64?
+    var opening: Int64?
 }
 
 enum Parser {
@@ -38,8 +44,13 @@ enum Parser {
         var byID: [String: UsageEvent] = [:]
         var out = Parsed()
         var cwd = state.cwd
+        var asked = state.asked ?? [:], took: [String: Int64] = [:]
         state.offset = try LineReader.forEachLine(path: path, from: state.offset, zstd: false) { line in
             autoreleasepool {
+                if line.contains("\"type\":\"api-request\"", within: 64) {
+                    if let o = line.json(), let id = o.str("id"), let t = epochMS(o.str("timestamp")) { asked[id] = t }
+                    return
+                }
                 if line.contains("\"type\":\"relocated\"", within: 64), let to = line.json()?.str("relocatedCwd") {
                     cwd = to
                     return
@@ -57,6 +68,8 @@ enum Parser {
                       let id = m.str("id"), let time = epoch(o.str("timestamp")) else { return }
                 let model = m.str("model") ?? ""
                 if model == "<synthetic>" { return }
+                // Each part of the reply is saved when it is finished, so the last one marks the end.
+                if let ref = o.str("requestRef"), let began = asked[ref], let t = epochMS(o.str("timestamp")), t >= began { took[id] = max(took[id] ?? 0, t - began) }
                 for case let c as [String: Any] in m["content"] as? [Any] ?? [] where c.str("type") == "tool_use" {
                     guard let call = c.str("id"), let name = c.str("name") else { continue }
                     out.tools.append(ToolEvent(key: stableKey(.claude, call), client: .claude, time: time, project: cwd ?? "", name: name))
@@ -79,7 +92,10 @@ enum Parser {
             }
         }
         state.cwd = cwd
+        // The reply to the last few may still be on its way.
+        state.asked = asked.isEmpty ? nil : Dictionary(uniqueKeysWithValues: asked.sorted { $0.value > $1.value }.prefix(4).map { ($0.key, $0.value) })
         out.events = Array(byID.values)
+        out.timings = took.map { Timing(key: stableKey(.claude, $0.key), took: $0.value) }
         return out
     }
 
@@ -105,7 +121,13 @@ enum Parser {
                           let id = p.str("response_id"), let time = epoch(o.str("timestamp")) else { return }
                     s.hasRecords = true
                     if let m = p.str("model") { s.model = m }
-                    event(stableKey(.codex, id), time, u)
+                    let key = stableKey(.codex, id)
+                    event(key, time, u)
+                    if let began = s.heard, let t = epochMS(o.str("timestamp")), t > began {
+                        // Faster than any model writes: something was noted late, so the time says nothing.
+                        if u.int("output_tokens") <= t - began { out.timings.append(Timing(key: key, took: t - began, guess: true)) }
+                    }
+                    if s.opening == nil { s.opening = key }
                 } else if line.contains("\"type\":\"token_count\"", within: head) {
                     guard let o = line.json(), let p = o.dict("payload"), let stamp = o.str("timestamp"), let time = epoch(stamp) else { return }
                     if let q = quota(p.dict("rate_limits"), time) { out.quota = q }
@@ -116,6 +138,11 @@ enum Parser {
                     if sum == s.lastTotal { return }
                     s.lastTotal = sum
                     event(stableKey(.codex, stamp, sum), time, last)
+                } else if line.contains("_call_output\"", within: head) || line.contains("\"type\":\"compacted\"", within: head) {
+                    if let t = epochMS(line.stamp) { s.heard = t }
+                } else if line.contains("\"type\":\"task_complete\"", within: head) {
+                    // The client times the first token once a turn, for the turn's first reply.
+                    if let key = s.opening, let first = (line.json()?.dict("payload")?["time_to_first_token_ms"] as? NSNumber)?.int64Value { out.timings.append(Timing(key: key, first: first)) }
                 } else if line.contains("_call\"", within: head), !line.contains("_call_output\"", within: head),
                           line.contains("\"type\":\"response_item\"", within: head) {
                     guard let o = line.json(), let p = o.dict("payload"), let type = p.str("type"), type.hasSuffix("_call"),
@@ -128,8 +155,9 @@ enum Parser {
                     s.cwd = p.str("cwd")
                     s.session = p.str("session_id") ?? p.str("id")
                     s.subagent = p.dict("source")?["subagent"] != nil
-                } else if !s.hasRecords, line.contains("\"type\":\"turn_context\"", within: head) {
-                    if let m = line.json()?.dict("payload")?.str("model") { s.model = m }
+                } else if line.contains("\"type\":\"turn_context\"", within: head) {
+                    if let t = epochMS(line.stamp) { (s.heard, s.opening) = (t, nil) }
+                    if !s.hasRecords, let m = line.json()?.dict("payload")?.str("model") { s.model = m }
                 }
             }
         }
@@ -164,7 +192,7 @@ enum Parser {
 
     static func dsh(_ path: String) throws -> Parsed {
         var out = Parsed()
-        var cwd = "", session: Int64 = 0, subagent = false
+        var cwd = "", session: Int64 = 0, subagent = false, began: Int64?
         _ = try LineReader.forEachLine(path: path, zstd: true) { line in
             autoreleasepool {
                 if line.contains("\"type\":\"session\"", within: 32) {
@@ -174,6 +202,8 @@ enum Parser {
                     session = stableKey(.dsh, (subagent ? o.str("parentSession") : nil) ?? o.str("id") ?? path)
                 } else if !subagent, line.contains("\"type\":\"session/title\"", within: 64) {
                     if let t = Title(session, line.json()?.dict("data")?.str("title")) { out.titles.append(t) }
+                } else if line.contains("\"type\":\"step/start\"", within: 64) {
+                    began = line.json()?.int("time")
                 } else if line.contains("\"type\":\"tool/call\"", within: 64) {
                     guard let o = line.json(), let d = o.dict("data"), let id = d.str("callId"), let name = d.str("name") else { return }
                     out.tools.append(ToolEvent(key: stableKey(.dsh, id, String(o.int("time"))), client: .dsh, time: o.int("time") / 1000,
@@ -181,6 +211,11 @@ enum Parser {
                 } else if line.contains("\"type\":\"assistant/message\"", within: 64) {
                     guard let o = line.json(), let d = o.dict("data"), let u = d.dict("usage"),
                           let m = d.dict("message"), let id = m.str("id") else { return }
+                    if let b = began, b > 0, o.int("time") >= b {
+                        let first = (d["stream"] as? [Any])?.first.flatMap { ($0 as? [String: Any])?.int("time") }
+                        out.timings.append(Timing(key: stableKey(.dsh, id), took: o.int("time") - b, first: first.flatMap { $0 >= b ? $0 - b : nil }))
+                    }
+                    began = nil
                     out.events.append(UsageEvent(
                         key: stableKey(.dsh, id), client: .dsh, time: o.int("time") / 1000, project: cwd,
                         model: bareModel(m.dict("source")?.str("model")), session: session, subagent: subagent,
@@ -226,6 +261,7 @@ enum Parser {
                 let tokens = Tokens(input: t.int("input"), output: t.int("output") + thinking, cacheRead: cache.int("read"),
                                     cacheWrite: cache.int("write"), reasoning: thinking)
                 guard tokens.total > 0 else { return }
+                if let t = o.dict("time"), t.int("created") > 0, t.int("completed") > t.int("created") { out.timings.append(Timing(key: stableKey(.opencode, id), took: t.int("completed") - t.int("created"))) }
                 out.events.append(UsageEvent(
                     key: stableKey(.opencode, id), client: .opencode, time: time, project: project,
                     model: bareModel(o.str("modelID") ?? o.dict("model")?.str("id")),

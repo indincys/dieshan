@@ -54,7 +54,7 @@ private func claudeLine(_ id: String, out: Int, cwd: String = "/w/app", stop: Bo
         let r = try Parser.claude(p, &s)
         let db = try temp("i.sqlite", "")
         _ = try Store(path: db).write([Store.Batch(path: p, client: .claude, record: FileRecord(signature: "s", state: s), parsed: r)])
-        #expect(try Store(path: db).titles == [stableKey(.claude, "s"): "Mine here"])
+        #expect(Titles(index: db).of([stableKey(.claude, "s")]) == [stableKey(.claude, "s"): "Mine here"])
     }
 
     @Test func movedSessionAndNonAssistantUsage() throws {
@@ -210,7 +210,7 @@ private func claudeLine(_ id: String, out: Int, cwd: String = "/w/app", stop: Bo
     func snapshot(_ events: [Event]) -> Snapshot {
         var s = Snapshot()
         s.names = [1: "/h/w/app", 2: "m", 3: "/h/w/site"]
-        s.events = events.sorted { $0.time < $1.time }
+        s.events = EventList(events.sorted { $0.time < $1.time })
         return s
     }
 
@@ -243,12 +243,12 @@ private func claudeLine(_ id: String, out: Int, cwd: String = "/w/app", stop: Bo
         #expect(st.report(q).amount.tokens.total == 10 && st.report(q).projects.map(\.name) == ["app"])
     }
 
-    @Test func eachProjectListsItsThreeBiggestSessions() {
+    @Test func eachProjectListsItsBiggestSessions() {
         var s = snapshot((1...5).map { event(at(20, 9), Int64($0 * 10), session: Int64($0)) } + [event(at(20, 8), 25, session: 2), event(at(20, 9), 999, project: 3, session: 9)])
         s.titles = [2: "Two"]
         let r = Stats(s, prices: .empty, home: "/h", calendar: cal).report(Query(from: at(20, 0), to: at(20, 0)))
         let app = r.projects.first { $0.name == "app" }!
-        #expect(app.top.map(\.id) == [5, 2, 4] && app.top.map(\.total) == [50, 45, 40] && app.sessions == 5)
+        #expect(app.top.map(\.id) == [5, 2, 4, 3, 1] && app.top.map(\.total) == [50, 45, 40, 30, 10] && app.sessions == 5)
         #expect(app.top[1].title == "Two" && app.top[1].start == at(20, 8) && app.top[0].title == nil)
     }
 
@@ -259,7 +259,7 @@ private func claudeLine(_ id: String, out: Int, cwd: String = "/w/app", stop: Bo
         // The 10th lost a session; the 11th is complete although the ledger disagrees on tokens; the 20th is too recent.
         let events = [event(at(10, 9), 100), event(at(11, 9), 100), event(at(11, 10), 100)]
         let rows = [row(10, .codex, 3, 350), row(11, .codex, 2, 900), row(12, .claude, 1, 7), row(20, .codex, 5, 50)]
-        let r = Ledger.missing(rows, events: events, names: [2: "m"], id: { _ in 2 }, calendar: cal, now: at(21, 14))
+        let r = Ledger.missing(rows, events: EventList(events), names: [2: "m"], id: { _ in 2 }, calendar: cal, now: at(21, 14))
         #expect(r.map(\.tokens.output) == [250, 7] && r.map(\.requests) == [2, 1])
         var s = snapshot(events)
         s.backfill = r
@@ -311,9 +311,10 @@ private func claudeLine(_ id: String, out: Int, cwd: String = "/w/app", stop: Bo
         later.complete = true
         let r = FileRecord(signature: "s", state: FileState())
         _ = try store.write([("a", e), ("b", later), ("c", e)].map { Store.Batch(path: $0.0, client: .claude, record: r, parsed: Parsed(events: [$0.1])) })
-        let b = try store.events(since: 0)
+        var b: [Event] = []
+        try store.events(since: 0) { b.append($0) }
         #expect(b.count == 1 && b[0].tokens.output == 8 && b[0].complete)
-        #expect(try store.loadFiles().count == 3)
+        #expect(try store.fileCounts()[.claude] == 3)
     }
 
     @Test func twoCopiesOfTheAppShareTheIndex() throws {
@@ -323,6 +324,8 @@ private func claudeLine(_ id: String, out: Int, cwd: String = "/w/app", stop: Bo
         func e(_ k: Int64) -> UsageEvent { UsageEvent(key: k, client: .codex, time: 0, project: "same", model: "m", session: 0, tokens: Tokens(output: 1)) }
         _ = try a.write([Store.Batch(path: "a", client: .codex, record: r, parsed: Parsed(events: [e(1)]))])
         _ = try b.write([Store.Batch(path: "b", client: .codex, record: r, parsed: Parsed(events: [e(2)]))])
-        #expect(try a.events(since: 0).count == 2)
+        var n = 0
+        try a.events(since: 0) { _ in n += 1 }
+        #expect(n == 2)
     }
 }

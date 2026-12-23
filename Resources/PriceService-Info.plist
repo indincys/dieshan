@@ -5,7 +5,7 @@
 	<key>CFBundleExecutable</key>
 	<string>PriceService</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.token-daily.prices</string>
+	<string>local.dieshan.prices</string>
 	<key>CFBundleName</key>
 	<string>PriceService</string>
 	<key>CFBundlePackageType</key>

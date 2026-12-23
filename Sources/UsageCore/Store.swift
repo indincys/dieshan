@@ -17,14 +17,14 @@ final class Store {
     private var statements: [String: OpaquePointer] = [:]
     private var nameIDs: [String: Int32] = [:]
     private(set) var names: [Int32: String] = [:]
-    private(set) var titles: [Int64: String] = [:]
-    private var chosen: Set<Int64> = []
+    let path: String
 
     init(path: String) throws {
+        self.path = path
         guard sqlite3_open(path, &db) == SQLITE_OK else { throw ReadError.sqlite(path) }
         sqlite3_busy_timeout(db, 3000)
         try exec("""
-            PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+            PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=1073741824;
             CREATE TABLE IF NOT EXISTS names(id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS events(
                 key INTEGER PRIMARY KEY, client INTEGER NOT NULL, time INTEGER NOT NULL, project INTEGER NOT NULL,
@@ -38,6 +38,7 @@ final class Store {
             CREATE TABLE IF NOT EXISTS ledger(
                 day TEXT NOT NULL, client INTEGER NOT NULL, model TEXT NOT NULL, requests INTEGER NOT NULL, input INTEGER NOT NULL,
                 output INTEGER NOT NULL, cread INTEGER NOT NULL, cwrite INTEGER NOT NULL, PRIMARY KEY(day, client, model));
+            CREATE TABLE IF NOT EXISTS timings(key INTEGER PRIMARY KEY, took INTEGER, first INTEGER, guess INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS titles(session INTEGER PRIMARY KEY, text TEXT NOT NULL, chosen INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
@@ -49,10 +50,22 @@ final class Store {
             INSERT OR IGNORE INTO meta VALUES('titles','1');
             COMMIT;
             """)
-        try query("SELECT session, text, chosen FROM titles") { st in
-            let s = sqlite3_column_int64(st, 0)
-            titles[s] = String(cString: sqlite3_column_text(st, 1))
-            if sqlite3_column_int(st, 2) != 0 { chosen.insert(s) }
+    }
+
+    /// Times were not always kept: files changed in the last week are read once more for them. Older ones are left
+    /// alone, there are fifty gigabytes of them.
+    func readTimings(since: Int) throws {
+        var had = false, recent: [String] = []
+        try query("SELECT 1 FROM meta WHERE key='timings'") { _ in had = true }
+        if had { return }
+        try query("SELECT path, signature FROM files") { st in
+            // Size, seconds and nanoseconds; see `UsageEngine.job`.
+            let part = String(cString: sqlite3_column_text(st, 1)).split(separator: ".")
+            if part.count > 2, let t = Int(part[1]), t >= since { recent.append(String(cString: sqlite3_column_text(st, 0))) }
+        }
+        try transaction {
+            for p in recent { try run("UPDATE files SET signature='', state='' WHERE path=?", [p] as [Any]) }
+            try run("INSERT OR IGNORE INTO meta VALUES('timings','1')", [] as [Any])
         }
     }
 
@@ -71,15 +84,19 @@ final class Store {
         }
     }
 
-    func loadFiles() throws -> [String: FileRecord] {
-        var out: [String: FileRecord] = [:]
-        let dec = JSONDecoder()
-        try query("SELECT path, signature, state FROM files") { st in
-            let state = try? dec.decode(FileState.self, from: Data(String(cString: sqlite3_column_text(st, 2)).utf8))
-            out[String(cString: sqlite3_column_text(st, 0))] =
-                FileRecord(signature: String(cString: sqlite3_column_text(st, 1)), state: state ?? FileState())
-        }
-        return out
+    /// What a file looked like when it was last read; nil when it never was.
+    func signature(of path: String) -> String? { look("SELECT signature FROM files WHERE path = ?", path) }
+
+    /// Where the last read of a file stopped.
+    func state(of path: String) -> FileState? {
+        look("SELECT state FROM files WHERE path = ?", path).flatMap { try? JSONDecoder().decode(FileState.self, from: Data($0.utf8)) }
+    }
+
+    private func look(_ sql: String, _ key: String) -> String? {
+        guard let st = try? prepared(sql) else { return nil }
+        defer { sqlite3_reset(st) }
+        sqlite3_bind_text(st, 1, key, -1, transient)
+        return sqlite3_step(st) == SQLITE_ROW ? String(cString: sqlite3_column_text(st, 0)) : nil
     }
 
     struct Batch {
@@ -90,9 +107,9 @@ final class Store {
     }
 
     /// Writes a batch atomically, so a file is never marked read without its events.
-    /// Returns the earliest time touched.
-    func write(_ batch: [Batch]) throws -> Int64? {
-        var earliest: Int64?
+    /// Returns the earliest time touched, and the tool calls that were new.
+    func write(_ batch: [Batch]) throws -> (since: Int64?, tools: [ToolCall]) {
+        var earliest: Int64?, calls: [ToolCall] = []
         let enc = JSONEncoder()
         try transaction {
             for item in batch {
@@ -109,47 +126,68 @@ final class Store {
                               e.subagent ? 1 : 0, e.complete ? 1 : 0, t.input, t.output, t.cacheRead, t.cacheWrite, t.cacheWrite1h, t.reasoning] as [Int64])
                 }
                 for t in item.parsed.tools {
+                    let project = try id(t.project), name = try id(t.name)
                     try run("INSERT OR IGNORE INTO tools VALUES(?,?,?,?,?)",
-                            [t.key, Int64(t.client.rawValue), t.time, Int64(try id(t.project)), Int64(try id(t.name))] as [Int64])
+                            [t.key, Int64(t.client.rawValue), t.time, Int64(project), Int64(name)] as [Int64])
+                    if sqlite3_changes(db) > 0 { calls.append(ToolCall(time: t.time, client: t.client, project: project, name: name)) }
                 }
-                for t in item.parsed.titles where t.chosen || !chosen.contains(t.session) {
-                    if t.chosen { chosen.insert(t.session) } else if titles[t.session] == t.text { continue }
-                    titles[t.session] = t.text
-                    try run("INSERT OR REPLACE INTO titles VALUES(?,?,?)", [t.session, t.text, Int64(t.chosen ? 1 : 0)] as [Any])
+                for t in item.parsed.timings {
+                    // A reply that was still being written gets longer; a guess gives way to a measured time.
+                    try run("""
+                        INSERT INTO timings VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+                        took=CASE WHEN excluded.took IS NULL OR (took IS NOT NULL AND excluded.guess > guess) THEN took WHEN took IS NULL OR excluded.guess < guess THEN excluded.took ELSE max(took,excluded.took) END,
+                        first=coalesce(excluded.first,first), guess=CASE WHEN excluded.took IS NULL THEN guess WHEN took IS NULL THEN excluded.guess ELSE min(guess,excluded.guess) END
+                        """, [t.key, t.took as Any, t.first as Any, Int64(t.guess ? 1 : 0)] as [Any])
+                }
+                for t in item.parsed.titles {
+                    // A chosen name is only ever replaced by another chosen one.
+                    try run("""
+                        INSERT INTO titles VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET text=excluded.text, chosen=excluded.chosen
+                        WHERE excluded.chosen OR (NOT chosen AND text != excluded.text)
+                        """, [t.session, t.text, Int64(t.chosen ? 1 : 0)] as [Any])
                 }
                 let state = String(decoding: try enc.encode(item.record.state), as: UTF8.self)
                 try run("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", [item.path, Int64(item.client.rawValue), item.record.signature, state])
             }
         }
-        return earliest
+        return (earliest, calls)
     }
 
-    func events(since: Int64) throws -> [Event] {
-        var out: [Event] = []
+    struct ToolCall { var time: Int64; var client: Client; var project: Int32; var name: Int32 }
+
+    func events(since: Int64, _ body: (Event) -> Void) throws {
         try query("""
             SELECT time, session, project, model, client, subagent, complete, input, output, cread, cwrite, cwrite1h, reasoning
             FROM events WHERE time >= \(since) ORDER BY time
             """) { st in
             func n(_ i: Int32) -> Int64 { sqlite3_column_int64(st, i) }
             guard let c = Client(rawValue: Int(n(4))) else { return }
-            out.append(Event(time: n(0), session: n(1), project: Int32(n(2)), model: Int32(n(3)), client: c, subagent: n(5) != 0,
+            body(Event(time: n(0), session: n(1), project: Int32(n(2)), model: Int32(n(3)), client: c, subagent: n(5) != 0,
                              complete: n(6) != 0, tokens: Tokens(input: n(7), output: n(8), cacheRead: n(9), cacheWrite: n(10),
                                                                  cacheWrite1h: n(11), reasoning: n(12))))
         }
-        return out
     }
+
+    /// Gives back what SQLite keeps for the next query.
+    func rest() { sqlite3_db_release_memory(db) }
 
     /// Tool calls per day, in local days.
     func toolCounts() throws -> [ToolCount] {
-        var out: [ToolCount] = []
-        try query("""
-            SELECT unixepoch(date(time,'unixepoch','localtime'),'utc') AS d, client, project, name, count(*) FROM tools GROUP BY 1,2,3,4 ORDER BY 1
-            """) { st in
-            guard let c = Client(rawValue: Int(sqlite3_column_int(st, 1))) else { return }
-            out.append(ToolCount(day: sqlite3_column_int64(st, 0), client: c, project: sqlite3_column_int(st, 2),
-                                 name: sqlite3_column_int(st, 3), count: Int(sqlite3_column_int64(st, 4))))
+        // Counted here in one pass over the table: SQLite would sort all of it, and work out the day for every row.
+        struct Key: Hashable { var day: Int64; var client: Int32; var project: Int32; var name: Int32 }
+        var counts: [Key: Int] = [:], days: [Int64: Int64] = [:]
+        try query("SELECT time, client, project, name FROM tools") { st in
+            // No time zone begins its day other than on a quarter of an hour.
+            let time = sqlite3_column_int64(st, 0), quarter = time / 900
+            let day = days[quarter] ?? {
+                let d = Int64(Calendar.current.startOfDay(for: Date(timeIntervalSince1970: Double(time))).timeIntervalSince1970)
+                days[quarter] = d
+                return d
+            }()
+            counts[Key(day: day, client: sqlite3_column_int(st, 1), project: sqlite3_column_int(st, 2), name: sqlite3_column_int(st, 3)), default: 0] += 1
         }
-        return out
+        return counts.compactMap { k, n in Client(rawValue: Int(k.client)).map { ToolCount(day: k.day, client: $0, project: k.project, name: k.name, count: n) } }
+            .sorted { $0.day < $1.day }
     }
 
     func fileCounts() throws -> [Client: Int] {
@@ -257,6 +295,7 @@ final class Store {
         for (i, a) in args.enumerated() {
             if let n = a as? Int64 { sqlite3_bind_int64(st, Int32(i + 1), n) }
             else if let s = a as? String { sqlite3_bind_text(st, Int32(i + 1), s, -1, transient) }
+            else { sqlite3_bind_null(st, Int32(i + 1)) }
         }
         guard sqlite3_step(st) == SQLITE_DONE else { throw failure() }
     }

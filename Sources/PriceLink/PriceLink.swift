@@ -5,4 +5,4 @@ import Foundation
     func fetchPrices(reply: @escaping @Sendable (Data?, String?) -> Void)
 }
 
-public let priceServiceName = "local.token-daily.prices"
+public let priceServiceName = "local.dieshan.prices"

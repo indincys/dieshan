@@ -4,6 +4,7 @@ import SQLite3
 /// Antigravity keeps one SQLite file per conversation, with protobuf blobs and no published schema.
 /// Field numbers below were worked out from real files and checked against each other:
 ///   gen_metadata.data  1.4 usage · 1.19 model id · 1.21 model name
+///                      1.11 time to the first token · 1.12 time from there to the end, both seconds and nanoseconds
 ///   usage              2 input · 3 output (= 9 + 10) · 4 cache write · 5 cache read · 9 thinking · 11 response id
 ///   steps.metadata     1.1 unix seconds · 9 the same usage message · 4.1 tool call id · 4.2 tool name
 ///   trajectory_metadata_blob.data  1.1 workspace URI · 1.3.1 repository name · 5 parent · 6 top conversation
@@ -66,12 +67,20 @@ enum Antigravity {
                            reasoning: Int64(u.varint(9) ?? 0))
             guard t.total > 0 else { continue }
             let model = modelName(g.string(21), id: g.string(19))
+            if let first = milliseconds(g.message(11)), let rest = milliseconds(g.message(12)) {
+                out.timings.append(Timing(key: stableKey(.antigravity, id), took: first + rest, first: first))
+            }
             out.events.append(UsageEvent(key: stableKey(.antigravity, id), client: .antigravity, time: time, project: project,
                                          model: model, session: session, subagent: state.subagent, tokens: t))
         }
         state.lastGen = lastGen
         state.lastStep = lastStep
         return out
+    }
+
+    private static func milliseconds(_ d: Proto?) -> Int64? {
+        guard let d, d.varint(1) != nil || d.varint(2) != nil else { return nil }
+        return Int64(d.varint(1) ?? 0) * 1000 + Int64(d.varint(2) ?? 0) / 1_000_000
     }
 
     static let summaries = "/conversation_summaries.db"

@@ -19,10 +19,12 @@ final class Fetcher: NSObject, PriceFetching {
     }
 }
 
+/// Once a day's work is a second of downloading, so it does not stay: launchd starts it again when it is next needed.
 final class Listener: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
         c.exportedInterface = NSXPCInterface(with: PriceFetching.self)
         c.exportedObject = Fetcher()
+        c.invalidationHandler = { exit(0) }
         c.resume()
         return true
     }

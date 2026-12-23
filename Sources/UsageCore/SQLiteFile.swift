@@ -21,6 +21,17 @@ final class SQLiteFile {
         self.db = db
     }
 
+    /// The app's own index, while the engine may be writing to it.
+    init(index path: String) throws {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
+            sqlite3_close(db)
+            throw ReadError.sqlite(path)
+        }
+        sqlite3_busy_timeout(db, 3000)
+        self.db = db
+    }
+
     deinit { sqlite3_close(db) }
 
     var failure: ReadError { .sqlite(String(cString: sqlite3_errmsg(db))) }

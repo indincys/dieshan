@@ -3,11 +3,11 @@
 
 Shares no code with the app: Python's json, the zstd command and Python's sqlite3 stand in for the
 app's own readers. Usage: verify.py REPORT.json PRICES.json CUTOFF [source ...]
-  REPORT  output of `TokenDaily --report --prices PRICES`; may still be being written
+  REPORT  output of `Dieshan --report --prices PRICES`; may still be being written
   PRICES  a download of https://models.dev/api.json
   CUTOFF  unix time just before the report was started: live sessions grow between the two counts, so
           a source with files changed later may differ slightly.
-Checks tokens, requests, one-hour cache writes, cost, cache savings, sessions, active time, tool calls.
+Checks daily totals, the findings of a past week, tokens, requests, one-hour cache writes, cost, cache savings, sessions, active time, tool calls.
 """
 import collections, concurrent.futures as cf, datetime, json, multiprocessing as mp, os, sqlite3, subprocess, sys, time
 
@@ -160,6 +160,26 @@ def price(api, model, claude):
             tiers = [(0, c)] + [(t["tier"]["size"], t) for t in c.get("tiers", []) if t["tier"]["type"] == "context"]
             return [(o, t["input"], t["output"], t.get("cache_read", t["input"]), t.get("cache_write", t["input"]), 2 * t["input"]) for o, t in tiers]
 
+def findings(seen, week, theirs):
+    """What the window calls findings, recounted for a week that is over. Returns the names of those that differ."""
+    a, b = week
+    inside = sorted((v[1], sum(v[0][:4]), v[3]) for v in seen.values() if a <= v[1] < b)
+    if not inside: return [] if not theirs["total"] else ["findings"]
+    total, sessions = sum(n for _, n, _ in inside), collections.Counter()
+    for _, n, s in inside: sessions[s] += n
+    best, start, last = (0, 0, 0), inside[0][0], inside[0][0]
+    for t, _, _ in inside:
+        if t - last > 900: start = t
+        last = t
+        if t - start > best[0]: best = (t - start, start, t)
+    mine = {"total": total, "before": sum(sum(v[0][:4]) for v in seen.values() if a - (b - a) <= v[1] < a),
+            "night": sum(n for t, n, _ in inside if time.localtime(t).tm_hour < 6) / total, "topSession": max(sessions.values()), "stretch": list(best[1:])}
+    # Conversations are ranked by cost where there are prices, so tokens only settle it without them.
+    bad = [k for k in mine if k in theirs and (abs(mine[k] - theirs[k]) > 1e-9 if k == "night" else mine[k] != theirs[k])
+           and not (k == "before" and theirs[k] == -1)]
+    for k in mine: print(f"    {'!' if k in bad else ' '} week {k:10} app {theirs.get(k)} verify {mine[k]}")
+    return ["week " + k for k in bad]
+
 if __name__ == "__main__":
     api, cutoff, ok = json.load(open(sys.argv[2])), float(sys.argv[3]), True
     with cf.ProcessPoolExecutor(5 if len(sys.argv) > 4 else 10, mp_context=mp.get_context("fork")) as ex:
@@ -183,6 +203,16 @@ if __name__ == "__main__":
             mine["toolCalls"], theirs["toolCalls"] = len(tools), a["toolCalls"]
             if name != "Antigravity":
                 mine["activeMinutes"], theirs["activeMinutes"] = 5 * len({v[1] // 300 for v in seen.values()}), a["activeMinutes"]
+            bad = []
+            if name != "Antigravity":
+                days = collections.Counter()
+                for v in seen.values(): days[time.strftime("%Y-%m-%d", time.localtime(v[1]))] += sum(v[0][:4])
+                # Files still being written only touch the last days.
+                late = time.strftime("%Y-%m-%d", time.localtime(cutoff - 86400))
+                off = [d for d in days.keys() | a["days"].keys() if d < late and days[d] != a["days"].get(d, 0)]
+                if off: bad.append("days"); print("    ! days that differ:", sorted(off)[:5])
+                mine["daysCompared"] = theirs["daysCompared"] = sum(d < late for d in days)
+                bad += findings(seen, app["week"], a["findings"])
             costs, saved, other = collections.Counter(), 0, collections.Counter()
             for (i, o, r, w, w1), _, m, _ in seen.values():
                 p = price(api, m, name == "Claude Code")
@@ -193,7 +223,7 @@ if __name__ == "__main__":
             mine["cost"], theirs["cost"] = sum(costs.values()), sum(a["costs"].get(m, 0) for m in costs)
             if not other: mine["saved"], theirs["saved"] = saved, a["saved"]
             live = sum(os.path.getmtime(f) > cutoff for f in files)
-            bad = [k for k in mine if abs(mine[k] - theirs[k]) > (abs(theirs[k]) * 0.002 if live else 1e-6 * abs(theirs[k]))]
+            bad += [k for k in mine if abs(mine[k] - theirs[k]) > (abs(theirs[k]) * 0.002 if live else 1e-6 * abs(theirs[k]))]
             ok &= not bad
             print(f"{'OK ' if not bad else 'BAD'} {name}: files {len(files)}, changed since {live}, copied requests under another session {conflicts}")
             for k in mine: print(f"    {'!' if k in bad else ' '} {k:13} app {theirs[k]:>18,.6g} verify {mine[k]:>18,.6g}" if isinstance(mine[k], float) else f"    {'!' if k in bad else ' '} {k:13} app {theirs[k]:>18,} verify {mine[k]:>18,}")

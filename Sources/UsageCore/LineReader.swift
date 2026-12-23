@@ -130,6 +130,13 @@ extension UnsafeRawBufferPointer {
         memmem(baseAddress!, Swift.min(count, limit), needle.utf8Start, needle.utf8CodeUnitCount) != nil
     }
 
+    /// The time a Codex line begins with, without reading the rest of what may be megabytes.
+    var stamp: String? {
+        guard count > 40, contains("{\"timestamp\":\"", within: 14) else { return nil }
+        let text = UnsafeRawBufferPointer(rebasing: self[14..<40])
+        return text.firstIndex(of: 34).map { String(decoding: text[..<$0], as: UTF8.self) }
+    }
+
     func json() -> [String: Any]? {
         let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: baseAddress!), count: count, deallocator: .none)
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -156,4 +163,11 @@ func epoch(_ s: String?) -> Int64? {
     t.tm_min = Int32(n(14, 16))
     t.tm_sec = Int32(n(17, 19))
     return Int64(timegm(&t))
+}
+
+/// The same in milliseconds.
+func epochMS(_ s: String?) -> Int64? {
+    guard let s, let t = epoch(s) else { return nil }
+    let digits = s.utf8.dropFirst(20).prefix(3).prefix { (48...57).contains($0) }
+    return t * 1000 + (digits.count == 3 ? digits.reduce(0) { $0 * 10 + Int64($1) - 48 } : 0)
 }

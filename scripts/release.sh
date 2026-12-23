@@ -17,9 +17,9 @@ for plist in Resources/Info.plist Resources/PriceService-Info.plist; do
 done
 swift test
 scripts/build.sh
-zip="dist/TokenDaily-$version.zip"
+zip="dist/Dieshan-$version.zip"
 rm -f "$zip"
-ditto -c -k --keepParent "dist/Token 日课.app" "$zip"
+ditto -c -k --keepParent "dist/叠山.app" "$zip"
 
 git add Resources/Info.plist Resources/PriceService-Info.plist
 git diff --cached --quiet || git commit -m "发布 v$version"

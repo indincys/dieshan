@@ -9,5 +9,5 @@ if CommandLine.arguments.contains("--report") {
 } else if CommandLine.arguments.contains("--snapshot") {
     MainActor.assumeIsolated { Snapshots.run() }
 } else {
-    TokenDailyApp.main()
+    DieshanApp.main()
 }

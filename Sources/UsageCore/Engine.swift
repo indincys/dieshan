@@ -1,16 +1,17 @@
 import CoreServices
 import Foundation
+import os
 
 /// Everything the interface needs, copied out of the index.
 public struct Snapshot: Sendable {
     /// Sorted by time.
-    public var events: [Event] = []
+    public var events = EventList()
     /// History cc-switch has for sessions that were deleted; sorted by time.
     public var backfill: [Event] = []
     public var tools: [ToolCount] = []
     public var names: [Int32: String] = [:]
     /// What conversations are called, by session.
-    public var titles: [Int64: String] = [:]
+    public var titles: Titles = [:]
     public var files: [Client: Int] = [:]
     public var quota: Quota?
     public var updated = Date.distantPast
@@ -33,12 +34,12 @@ public final class UsageEngine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "usage.engine", qos: .utility)
     private let sources: [Source]
     private let store: Store
-    private var files: [String: FileRecord]
     private var snapshot = Snapshot()
     private var stream: FSEventStreamRef?
     private var timer: DispatchSourceTimer?
     private let ledgerPath: String
-    private var toolsRead = Date.distantPast
+    private var toolsCounted = Date.distantPast
+    private var close = false
     private let onChange: @Sendable (Snapshot) -> Void
 
     public init(home: String, database: String, onChange: @escaping @Sendable (Snapshot) -> Void) throws {
@@ -59,7 +60,8 @@ public final class UsageEngine: @unchecked Sendable {
         ]
         ledgerPath = home + "/.cc-switch/cc-switch.db"
         store = try Store(path: database)
-        files = try store.loadFiles()
+        try? store.readTimings(since: Int(Date().timeIntervalSince1970) - 7 * 86400)
+        snapshot.titles = Titles(index: database)
         self.onChange = onChange
     }
 
@@ -67,7 +69,7 @@ public final class UsageEngine: @unchecked Sendable {
     public func start() {
         queue.async { [self] in
             snapshot.quota = store.quota
-            reload(since: 0, full: true)
+            reload(since: 0, full: true, recount: true)
             watch()
             scanAll()
             let t = DispatchSource.makeTimerSource(queue: queue)
@@ -136,7 +138,7 @@ public final class UsageEngine: @unchecked Sendable {
                 modified = max(modified, w.st_mtimespec.tv_sec)
             }
         }
-        if files[path]?.signature == sig { return nil }
+        if store.signature(of: path) == sig { return nil }
         return Job(client: client, path: path, signature: sig, modified: modified)
     }
 
@@ -147,23 +149,35 @@ public final class UsageEngine: @unchecked Sendable {
         var dirty: Int64?
         var lastPublish = Date()
         var publishCost = 0.0
-        let step = 96
+        let step = 32
+        // Counted again from scratch now and then; in between, new calls are added one by one.
+        let recount = full && (jobs.count > step || Date().timeIntervalSince(toolsCounted) > 60)
         for start in stride(from: 0, to: jobs.count, by: step) {
             let part = Array(jobs[start..<min(start + step, jobs.count)])
             var results = [Store.Batch?](repeating: nil, count: part.count)
-            let known = part.map { files[$0.path]?.state }
+            let known = part.map { store.state(of: $0.path) }
             results.withUnsafeMutableBufferPointer { buf in
                 nonisolated(unsafe) let slots = buf
-                DispatchQueue.concurrentPerform(iterations: part.count) { i in
-                    slots[i] = Self.read(part[i], known[i])
+                // Two at a time: each may hold a file's worth of lines, and the disk is not faster for more.
+                let next = OSAllocatedUnfairLock(initialState: 0)
+                DispatchQueue.concurrentPerform(iterations: min(2, part.count)) { _ in
+                    while true {
+                        let i = next.withLock { n in
+                            n += 1
+                            return n - 1
+                        }
+                        guard i < part.count else { return }
+                        autoreleasepool { slots[i] = Self.read(part[i], known[i]) }
+                    }
                 }
             }
             let done = results.compactMap { $0 }
             failures += part.count - done.count
             do {
-                if let t = try store.write(done) { dirty = min(dirty ?? t, t) }
+                let wrote = try store.write(done)
+                if let t = wrote.since { dirty = min(dirty ?? t, t) }
+                if !recount { count(wrote.tools) }
                 for d in done {
-                    files[d.path] = d.record
                     if let q = d.parsed.quota, q.seen > snapshot.quota?.seen ?? .distantPast {
                         snapshot.quota = q
                         store.quota = q
@@ -185,9 +199,10 @@ public final class UsageEngine: @unchecked Sendable {
         snapshot.progress = nil
         snapshot.failures = failures
         snapshot.updated = Date()
-        reload(since: dirty, full: full)
+        reload(since: dirty, full: full, recount: recount)
         // malloc keeps the big read buffers of a long scan for reuse; an app that idles all day should not.
-        if jobs.count > step { malloc_zone_pressure_relief(nil, 0) }
+        store.rest()
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     private static func read(_ job: Job, _ known: FileState?) -> Store.Batch? {
@@ -202,13 +217,11 @@ public final class UsageEngine: @unchecked Sendable {
     }
 
     /// Re-reads events from `since` on and publishes. A full pass also refreshes the backfill and tool counts.
-    private func reload(since: Int64?, full: Bool = false) {
-        if let since, let fresh = try? store.events(since: since) {
-            // Sorted by time, so what changed is always at the end.
-            var keep = snapshot.events.count
-            while keep > 0, snapshot.events[keep - 1].time >= since { keep -= 1 }
-            snapshot.events.removeSubrange(keep...)
-            snapshot.events += fresh
+    private func reload(since: Int64?, full: Bool = false, recount: Bool = false) {
+        if let since {
+            // Work goes on in today's sessions; what is older seldom changes and need not be kept at hand.
+            let today = Int64(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+            try? snapshot.events.replace(since: since, settled: today) { try store.events(since: since, $0) }
         }
         if full {
             if let rows = try? Ledger.read(ledgerPath) { try? store.write(ledger: rows) }
@@ -217,18 +230,45 @@ public final class UsageEngine: @unchecked Sendable {
                                                id: { (try? self.store.id($0)) ?? 0 }, calendar: .current, now: Date())
             snapshot.files = (try? store.fileCounts()) ?? [:]
         }
-        if full || Date().timeIntervalSince(toolsRead) > 60 {
+        if recount {
             snapshot.tools = (try? store.toolCounts()) ?? []
-            toolsRead = Date()
+            toolsCounted = Date()
         }
         snapshot.names = store.names
-        snapshot.titles = store.titles
         onChange(snapshot)
+    }
+
+    /// Adds single calls to the daily counts, which were counted in full at the last full pass.
+    private func count(_ calls: [Store.ToolCall]) {
+        for c in calls {
+            let day = Int64(Calendar.current.startOfDay(for: Date(timeIntervalSince1970: Double(c.time))).timeIntervalSince1970)
+            if let i = snapshot.tools.lastIndex(where: { $0.day == day && $0.name == c.name && $0.project == c.project && $0.client == c.client }) {
+                snapshot.tools[i].count += 1
+            } else {
+                snapshot.tools.append(ToolCount(day: day, client: c.client, project: c.project, name: c.name, count: 1))
+            }
+        }
     }
 
     // MARK: Watching
 
-    private func watch() {
+    /// Someone is looking: requests show up within a second or so instead of being gathered for a few.
+    public func follow(closely: Bool) {
+        queue.async { [self] in
+            guard closely != close else { return }
+            close = closely
+            guard let old = stream else { return }
+            let last = FSEventStreamGetLatestEventId(old)
+            FSEventStreamFlushSync(old)
+            FSEventStreamStop(old)
+            FSEventStreamInvalidate(old)
+            FSEventStreamRelease(old)
+            stream = nil
+            watch(since: last)
+        }
+    }
+
+    private func watch(since: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)) {
         let dirs = sources.map(\.dir).filter { FileManager.default.fileExists(atPath: $0) }
         guard !dirs.isEmpty else { return }
         var ctx = FSEventStreamContext()
@@ -240,7 +280,7 @@ public final class UsageEngine: @unchecked Sendable {
         }
         let flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagIgnoreSelf
         stream = FSEventStreamCreate(nil, callback, &ctx, dirs as CFArray,
-                                     FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 4, UInt32(flags))
+                                     since, close ? 1 : 4, UInt32(flags))
         guard let stream else { return }
         FSEventStreamSetDispatchQueue(stream, queue)
         FSEventStreamStart(stream)
