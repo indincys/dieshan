@@ -18,6 +18,9 @@ import UsageCore
             for dark in [false, true] where !only.contains("--scenes") && !only.contains(dark ? "--light" : "--dark") {
                 await draw(TodayPanel(model: model), "panel", dark)
                 await draw(StatsView(model: model).frame(width: 1180, height: 840), "stats-smallest", dark)
+                model.page = .log
+                await draw(StatsView(model: model).frame(width: 1180, height: 840), "log-smallest", dark)
+                model.page = .overview
                 for p in [Preset.today, .week, .month, .all] {
                     model.choose(p)
                     while model.working { try? await Task.sleep(for: .milliseconds(50)) }

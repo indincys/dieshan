@@ -291,6 +291,9 @@ final class AppModel {
         (logModel, logSession, page) = (nil, nil, .log)
     }
 
+    /// Back to everything within the chosen days.
+    func unfilter() { (project, client, logModel, logSession) = (nil, nil, nil, nil) }
+
     // MARK: Milestones
 
     private func mark() {

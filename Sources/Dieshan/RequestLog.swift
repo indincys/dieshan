@@ -63,18 +63,33 @@ struct RequestLog: View {
                     .help("会话文件已删除，只剩 cc-switch 的每日账本，看不到单次请求")
             }
             if let s = model.logSession { chip(s.title) { model.logSession = nil } }
-            if let m = model.logModel { chip(ModelName.shown(m, among: model.report.models)) { model.logModel = nil } }
-            Spacer(minLength: 8)
-            Text("≈ 是估算，— 是没有记录").font(.caption).foregroundStyle(.secondary)
-                .help("Claude Code、Antigravity、dsh 和 opencode 记下了请求的起止时间。Codex 没记开始时间，从模型上一次收到内容算起，所以标 ≈。\n首字只有 Antigravity 和 dsh 每次都记；Codex 每轮只记第一次；Claude Code 不记。\n耗时从这个版本开始保存，更早的只补读了最近 7 天改动过的会话。")
-            Picker("模型", selection: $model.logModel) {
-                Text("全部模型").tag(String?.none)
-                ForEach(model.report.models) { m in Text(ModelName.shown(m.id, among: model.report.models)).tag(String?.some(m.id)) }
+            ModelChoice(models: model.report.models, choice: $model.logModel)
+            if outside {
+                Button { withAnimation(.easeOut(duration: 0.18)) { model.unfilter() } } label: {
+                    HStack(spacing: 4) { Pulse(); Text("筛选外有新请求，看全部") }.font(.caption.weight(.medium)).foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 8).frame(height: 20).background(Theme.accent.opacity(0.12), in: .capsule).contentShape(Capsule())
+                }
+                .buttonStyle(Press())
+                .fixedSize()
+                .help("现在只看：\(narrowed)")
+            } else {
+                Text("≈ 是估算，— 是没有记录").font(.caption).foregroundStyle(.secondary)
+                    .help("Claude Code、Antigravity、dsh 和 opencode 记下了请求的起止时间。Codex 没记开始时间，从模型上一次收到内容算起，所以标 ≈。\n首字只有 Antigravity 和 dsh 每次都记；Codex 每轮只记第一次；Claude Code 不记。\n耗时从这个版本开始保存，更早的只补读了最近 7 天改动过的会话。")
             }
-            .pickerStyle(.menu).controlSize(.small).labelsHidden().fixedSize()
         }
         .lineLimit(1)
         .frame(height: 22)
+    }
+
+    /// The latest request of all is one that a filter set elsewhere leaves out; which model is picked shows right here.
+    private var outside: Bool {
+        guard let r = model.recent.first, model.covered.to == Calendar.current.startOfDay(for: Date()) else { return false }
+        let f = model.requestFilter
+        return f.client.map { $0 != r.client } ?? false || f.project.map { $0 != r.project } ?? false || f.session.map { $0 != r.session } ?? false
+    }
+
+    private var narrowed: String {
+        [model.project.map { p in model.everyProject.projects.first { $0.id == p }?.name ?? p }, model.client?.name, model.logSession?.title].compactMap { $0 }.joined(separator: "、")
     }
 
     private func chip(_ text: String, clear: @escaping () -> Void) -> some View {
@@ -161,6 +176,58 @@ struct RequestLog: View {
         let have = Set(rows.map(\.id))
         rows += next.filter { !have.contains($0.id) }
         ended = next.count < Self.page
+    }
+}
+
+/// The models used most, side by side, as many as there is room for; the rest are in a menu at the end.
+private struct ModelChoice: View {
+    let models: [Row]
+    @Binding var choice: String?
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            ForEach(Array(stride(from: min(8, models.count), through: 1, by: -1)), id: \.self) { row($0) }
+            Color.clear.frame(width: 0, height: 20)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 8)
+    }
+
+    private func row(_ n: Int) -> some View {
+        // The one picked from the menu takes the last place.
+        let head = Array(models.prefix(n)), out = head.contains { $0.id == choice } ? nil : models.first { $0.id == choice }
+        let shown = out.map { head.dropLast() + [$0] } ?? head, rest = models.filter { m in !shown.contains { $0.id == m.id } }
+        return HStack(spacing: 5) {
+            pill(on: choice == nil, "看全部模型", { choice = nil }) { Text("全部模型") }
+            ForEach(shown) { m in
+                let on = choice == m.id
+                pill(on: on, "\(ModelName.shown(m.id, among: models))，\(Format.text(m.total)) Token\n" + (on ? "再点一下看全部" : "点一下只看它"), { choice = on ? nil : m.id }) {
+                    HStack(spacing: 4) {
+                        ModelMark(id: m.id, client: m.clients.max { $0.value < $1.value }?.key ?? .claude, size: 12)
+                        Text(ModelName.shown(m.id, among: models))
+                    }
+                }
+            }
+            if !rest.isEmpty {
+                Menu("其他 \(rest.count) 个") {
+                    ForEach(rest) { m in Button(ModelName.shown(m.id, among: models)) { choice = m.id } }
+                }
+                .menuStyle(.button).buttonStyle(.plain).font(.caption).foregroundStyle(.secondary).fixedSize()
+            }
+        }
+        .fixedSize()
+    }
+
+    private func pill(on: Bool, _ help: String, _ act: @escaping () -> Void, @ViewBuilder _ face: () -> some View) -> some View {
+        Button { withAnimation(.easeOut(duration: 0.18)) { act() } } label: {
+            face().font(.caption.weight(on ? .semibold : .medium)).foregroundStyle(on ? .white : .primary.opacity(0.8))
+                .padding(.horizontal, 9).frame(height: 20)
+                .background(on ? Theme.accent : Color.primary.opacity(0.07), in: .capsule)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(Press())
+        .help(help)
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 

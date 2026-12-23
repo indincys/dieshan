@@ -40,6 +40,13 @@ public final class UsageEngine: @unchecked Sendable {
     private let ledgerPath: String
     private var toolsCounted = Date.distantPast
     private var close = false
+    /// Files written to lately, and what each looked like when last seen. A client that keeps its session open while it
+    /// writes sets off no file event until it closes it, so these are looked at again and again.
+    private var hot: [String: Hot] = [:]
+    private struct Hot { let client: Client, signature: String, modified: Int }
+    private static let hotFor = 2 * 86400
+    private var walked = Date.distantPast
+    private var poll: DispatchSourceTimer?
     private let onChange: @Sendable (Snapshot) -> Void
 
     public init(home: String, database: String, onChange: @escaping @Sendable (Snapshot) -> Void) throws {
@@ -73,11 +80,12 @@ public final class UsageEngine: @unchecked Sendable {
             watch()
             scanAll()
             let t = DispatchSource.makeTimerSource(queue: queue)
-            // File events do the real work; this only catches anything they missed.
+            // File events and the look at the hot files do the real work; this only catches anything they missed.
             t.schedule(deadline: .now() + 3600, repeating: 3600, leeway: .seconds(300))
             t.setEventHandler { [weak self] in self?.scanAll() }
             t.resume()
             timer = t
+            glance()
         }
     }
 
@@ -100,8 +108,14 @@ public final class UsageEngine: @unchecked Sendable {
         let modified: Int
     }
 
-    private func scanAll() {
+    private func scanAll() { process(walk(), full: true) }
+
+    /// Goes through all the folders for files that changed since they were read.
+    private func walk() -> [Job] {
         var jobs: [Job] = []
+        walked = Date()
+        let old = Int(walked.timeIntervalSince1970) - Self.hotFor
+        hot = hot.filter { $0.value.modified > old }
         for s in sources {
             guard let root = strdup(s.dir) else { continue }
             defer { free(root) }
@@ -114,7 +128,36 @@ public final class UsageEngine: @unchecked Sendable {
                 if s.matches(path), let j = job(s.client, path, st.pointee) { jobs.append(j) }
             }
         }
-        process(jobs, full: true)
+        return jobs
+    }
+
+    /// Looks at the hot files every second while someone is watching, and now and then for the figure in the menu bar.
+    private func glance() {
+        poll?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue), every = close ? 1.0 : 15
+        t.schedule(deadline: .now() + every, repeating: every, leeway: .milliseconds(close ? 200 : 5000))
+        t.setEventHandler { [weak self] in self?.lookAgain() }
+        t.resume()
+        poll = t
+    }
+
+    private func lookAgain() {
+        var jobs: [Job] = []
+        if close, Date().timeIntervalSince(walked) > 120 {
+            // An old session taken up again is not among the hot files yet.
+            jobs = walk()
+        } else {
+            for (path, h) in hot {
+                var st = stat()
+                guard lstat(path, &st) == 0 else {
+                    hot[path] = nil
+                    continue
+                }
+                // One that could not be read is tried again when it changes, not every second.
+                if Self.look(h.client, path, st).signature != h.signature, let j = job(h.client, path, st) { jobs.append(j) }
+            }
+        }
+        if !jobs.isEmpty { process(jobs, full: false) }
     }
 
     private func scan(_ changed: Set<String>) {
@@ -129,6 +172,13 @@ public final class UsageEngine: @unchecked Sendable {
 
     /// Nil when the file is exactly as it was last read.
     private func job(_ client: Client, _ path: String, _ st: stat) -> Job? {
+        let (sig, modified) = Self.look(client, path, st)
+        if modified > Int(Date().timeIntervalSince1970) - Self.hotFor { hot[path] = Hot(client: client, signature: sig, modified: modified) }
+        if store.signature(of: path) == sig { return nil }
+        return Job(client: client, path: path, signature: sig, modified: modified)
+    }
+
+    private static func look(_ client: Client, _ path: String, _ st: stat) -> (signature: String, modified: Int) {
         var sig = "\(st.st_size).\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
         var modified = st.st_mtimespec.tv_sec
         if client == .antigravity || client == .opencode {
@@ -138,8 +188,7 @@ public final class UsageEngine: @unchecked Sendable {
                 modified = max(modified, w.st_mtimespec.tv_sec)
             }
         }
-        if store.signature(of: path) == sig { return nil }
-        return Job(client: client, path: path, signature: sig, modified: modified)
+        return (sig, modified)
     }
 
     private func process(_ unsorted: [Job], full: Bool) {
@@ -258,6 +307,7 @@ public final class UsageEngine: @unchecked Sendable {
             guard closely != close else { return }
             close = closely
             guard let old = stream else { return }
+            glance()
             let last = FSEventStreamGetLatestEventId(old)
             FSEventStreamFlushSync(old)
             FSEventStreamStop(old)

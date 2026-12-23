@@ -51,7 +51,11 @@ final class WindowKeeper: NSObject, NSWindowDelegate {
 
     func showStats(_ model: AppModel) {
         model.windowOpen = true
-        show("叠山", StatsView(model: model), resizable: true) { model.windowOpen = false }
+        show("叠山", StatsView(model: model), resizable: true) {
+            model.windowOpen = false
+            // Opened again it starts with everything, not with what was looked for the last time.
+            model.unfilter()
+        }
     }
 
     func show(_ title: String, _ view: some View, resizable: Bool, onClose: @escaping () -> Void = {}) {
