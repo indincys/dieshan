@@ -841,6 +841,8 @@ struct SourcesLine: View {
                 Text("\(c.incomplete.formatted()) 次请求输出偏低").underline(pattern: .dot)
                     .help("\(c.id.name) 有 \(c.incomplete.formatted()) 次请求只存下了回复的开头，多数是子代理。它们的输出数偏低，应用不做估算。")
             }
+            Text("不含 Claude 项目").underline(pattern: .dot)
+                .help("Claude 项目能在本地文件夹里干活，但请求是从云端发出的，用量没有记在这台 Mac 上。")
             Spacer(minLength: 0)
             Button(model.fetchingPrices ? "正在更新价格" : model.hasPrices ? "价格 \(Format.day(model.prices.fetched))更新" : "没有价格表") { model.refreshPrices(force: true) }
                 .buttonStyle(.plain)

@@ -29,6 +29,8 @@ public final class UsageEngine: @unchecked Sendable {
         /// A folder to search, or the one file itself.
         let dir: String
         let matches: @Sendable (String) -> Bool
+        /// Clients may keep these files open and add to them. A database is noticed by the log that appears beside it.
+        var grows = false
     }
 
     private let queue = DispatchQueue(label: "usage.engine", qos: .utility)
@@ -46,6 +48,8 @@ public final class UsageEngine: @unchecked Sendable {
     private struct Hot { let client: Client, signature: String, modified: Int }
     private static let hotFor = 2 * 86400
     private var walked = Date.distantPast
+    /// When the files that grow were last gone through for ones written to since.
+    private var sought = Date.distantPast
     private var poll: DispatchSourceTimer?
     private let onChange: @Sendable (Snapshot) -> Void
 
@@ -54,8 +58,8 @@ public final class UsageEngine: @unchecked Sendable {
         let rollout: @Sendable (String) -> Bool = { $0.hasSuffix(".jsonl") || $0.hasSuffix(".jsonl.zst") }
         let db: @Sendable (String) -> Bool = { $0.hasSuffix(".db") }
         sources = [
-            Source(client: .claude, dir: home + "/.claude/projects", matches: jsonl),
-            Source(client: .codex, dir: home + "/.codex/sessions", matches: rollout),
+            Source(client: .claude, dir: home + "/.claude/projects", matches: jsonl, grows: true),
+            Source(client: .codex, dir: home + "/.codex/sessions", matches: rollout, grows: true),
             Source(client: .codex, dir: home + "/.codex/archived_sessions", matches: rollout),
             Source(client: .antigravity, dir: home + "/.gemini/antigravity/conversations", matches: db),
             Source(client: .antigravity, dir: home + "/.gemini/antigravity-cli/conversations", matches: db),
@@ -112,10 +116,22 @@ public final class UsageEngine: @unchecked Sendable {
 
     /// Goes through all the folders for files that changed since they were read.
     private func walk() -> [Job] {
-        var jobs: [Job] = []
-        walked = Date()
+        (walked, sought) = (Date(), Date())
         let old = Int(walked.timeIntervalSince1970) - Self.hotFor
         hot = hot.filter { $0.value.modified > old }
+        return go(through: sources)
+    }
+
+    /// Finds old sessions taken up again, which are not among the hot files yet. Cheap: what was not written to since
+    /// the last time is passed over unread.
+    private func seek() -> [Job] {
+        let since = Int(sought.timeIntervalSince1970) - 2
+        sought = Date()
+        return go(through: sources.filter(\.grows), since: since)
+    }
+
+    private func go(through sources: [Source], since: Int = .min) -> [Job] {
+        var jobs: [Job] = []
         for s in sources {
             guard let root = strdup(s.dir) else { continue }
             defer { free(root) }
@@ -123,7 +139,7 @@ public final class UsageEngine: @unchecked Sendable {
             guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_COMFOLLOW | FTS_NOCHDIR, nil) else { continue }
             defer { fts_close(fts) }
             while let e = fts_read(fts) {
-                guard Int32(e.pointee.fts_info) == FTS_F, let st = e.pointee.fts_statp else { continue }
+                guard Int32(e.pointee.fts_info) == FTS_F, let st = e.pointee.fts_statp, st.pointee.st_mtimespec.tv_sec >= since else { continue }
                 let path = String(cString: e.pointee.fts_path)
                 if s.matches(path), let j = job(s.client, path, st.pointee) { jobs.append(j) }
             }
@@ -144,7 +160,6 @@ public final class UsageEngine: @unchecked Sendable {
     private func lookAgain() {
         var jobs: [Job] = []
         if close, Date().timeIntervalSince(walked) > 120 {
-            // An old session taken up again is not among the hot files yet.
             jobs = walk()
         } else {
             for (path, h) in hot {
@@ -155,6 +170,10 @@ public final class UsageEngine: @unchecked Sendable {
                 }
                 // One that could not be read is tried again when it changes, not every second.
                 if Self.look(h.client, path, st).signature != h.signature, let j = job(h.client, path, st) { jobs.append(j) }
+            }
+            if Date().timeIntervalSince(sought) > (close ? 3 : 60) {
+                let known = Set(jobs.map(\.path))
+                jobs += seek().filter { !known.contains($0.path) }
             }
         }
         if !jobs.isEmpty { process(jobs, full: false) }

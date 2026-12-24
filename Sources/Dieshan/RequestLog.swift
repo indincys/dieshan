@@ -56,7 +56,7 @@ struct RequestLog: View {
             Text(total.formatted()).font(Theme.numeral(13)).foregroundStyle(.secondary)
             if model.covered.to == Calendar.current.startOfDay(for: Date()) {
                 HStack(spacing: 4) { Pulse(); Text("实时") }.font(.caption).foregroundStyle(.secondary)
-                    .help("请求完成后一两秒内出现在最上面")
+                    .help("这台 Mac 上的请求完成后几秒内出现在最上面。\nClaude 项目能在本地文件夹里干活，但请求是从云端发出的，用量没有记在这台 Mac 上，所以不在日志和总量里。")
             }
             if model.report.backfilled.requests > 0, model.logSession == nil, model.logModel == nil {
                 Text("补录的 \(Format.text(model.report.backfilled.tokens.total)) 没有逐条记录").font(.caption).foregroundStyle(.secondary)
